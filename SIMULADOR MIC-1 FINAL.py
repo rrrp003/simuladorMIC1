@@ -1,407 +1,608 @@
 import tkinter as tk
 from tkinter import ttk, font, filedialog, messagebox
 
-# 1. BACKEND 
+# =====================================================================
+# 1. COMPONENTES DE HARDWARE DA MICROARQUITETURA
+# =====================================================================
 
-class StackOverflow(Exception): pass
-class StackUnderflow(Exception): pass
+class ULA:
+    def __init__(self):
+        self.n = False  
+        self.z = False  
+
+    def executar(self, a, b, controle, lshift=False):
+        if controle == "ADD": res_alu = a + b
+        elif controle == "AND": res_alu = a & b
+        elif controle == "INV_A": res_alu = ~a
+        elif controle == "INV_B": res_alu = ~b
+        elif controle == "PASS_A": res_alu = a
+        elif controle == "PASS_B": res_alu = b
+        else: res_alu = 0
+        
+        res_alu = res_alu & 0xFFFF
+        self.z = (res_alu == 0)
+        self.n = (res_alu & 0x8000) != 0
+        
+        if lshift: res_final = (res_alu << 1) & 0xFFFF
+        else: res_final = res_alu
+            
+        return res_final
+
+class CacheL1:
+    def __init__(self, ram):
+        self.ram = ram
+        self.linhas = [{'tag': None, 'dado': 0} for _ in range(16)]
+        self.hits = 0
+        self.misses = 0
+
+    def read(self, endereco):
+        idx = endereco % 16
+        tag = endereco // 16
+        if self.linhas[idx]['tag'] == tag:
+            self.hits += 1
+            return self.linhas[idx]['dado']
+        self.misses += 1
+        dado = self.ram[endereco]
+        self.linhas[idx] = {'tag': tag, 'dado': dado}
+        return dado
+
+    def write(self, endereco, valor):
+        idx = endereco % 16
+        tag = endereco // 16
+        self.linhas[idx] = {'tag': tag, 'dado': valor}
+        self.ram[endereco] = valor
+
+    def reset(self):
+        self.linhas = [{'tag': None, 'dado': 0} for _ in range(16)]
+        self.hits = 0; self.misses = 0
+
+# =====================================================================
+# 2. A PLACA-MÃE (DATAPATH E CONTROLE)
+# =====================================================================
 
 class MIC1Simulator:
     def __init__(self):
         self.tamanhoDaMemoria = 4096
         self.memoria = [0] * self.tamanhoDaMemoria
+        self.ula = ULA()
+        self.cache = CacheL1(self.memoria)
 
-        # Registradores
-        self.pc = 0 
-        self.ac = 0 
-        self.sp = self.tamanhoDaMemoria - 1 
-        self.mar = 0 
-        self.mbr = 0 
-        self.ir = 0 
+        self.pc = 0; self.ac = 0; self.sp = self.tamanhoDaMemoria - 1 
+        self.mar = 0; self.mbr = 0; self.ir = 0 
+        self.mpc = 0; self.tir = 0; self.a = 0     
         
-        # Flags
-        self.zero_flag = False
-        self.negative_flag = False
-
-        # Instruções
-        self.instructions = {
-            0x00: ("HALT", self.halt),
-            0x01: ("LODD", self.load),   # Load Direct (Lê da memória)
-            0x02: ("STOD", self.store),  # Store Direct (Grava na memória)
-            0x03: ("ADDD", self.add),    # Add Direct
-            0x04: ("SUBD", self.sub),    # Sub Direct
-            0x05: ("JPOS", self.jpos),
-            0x06: ("STODL", self.stodl),
-            0x07: ("LOCO", self.lodcons), # Load Constant (Imediato)
-            0x08: ("JUMP", self.jump),
-            0x09: ("JZER", self.jumpZERO),
-            0x0A: ("JNEG", self.jneg),
-            0x0B: ("ADDL", self.addl),
-            0x0C: ("INSP", self.insp),
-            0x0D: ("PUSH", self.push),
-            0x0E: ("POP", self.pop),
-            0x0F: ("INS", self.ins_dummy),
-            0x10: ("OUT", self.out_dummy),
-        }
-
+        self.amask = 0x0FFF; self.smask = 0x00FF
         self.rodando = False 
 
-    # --- Métodos de Memória ---
-    def lerMemoria(self, endereco):
-        if 0 <= endereco < self.tamanhoDaMemoria: return self.memoria[endereco]
-        raise ValueError(f"Endereço inválido: {endereco}")
+        # Estatísticas
+        self.ciclos_clock = 0
+        self.instrucoes_executadas = 0
 
-    def escreveNaMemoria(self, endereco, valor):
-        if 0 <= endereco < self.tamanhoDaMemoria: self.memoria[endereco] = valor & 0xFFFF
-        else: raise ValueError(f"Endereço inválido: {endereco}")
+    def rd(self):
+        self.mar = self.mar & self.amask
+        self.mbr = self.cache.read(self.mar)
 
-    def operacaoPUSH(self, valor):
-        self.escreveNaMemoria(self.sp, valor)
-        self.sp -= 1
-        if self.sp < 0: raise StackOverflow("Estouro de pilha")
+    def wr(self):
+        self.mar = self.mar & self.amask
+        self.cache.write(self.mar, self.mbr)
 
-    def operacaoPOP(self):
-        self.sp += 1
-        if self.sp >= self.tamanhoDaMemoria: raise StackUnderflow("Underflow de pilha")
-        return self.lerMemoria(self.sp)
+    def run_micro_step(self):
+        self.ciclos_clock += 1
+        mpc = self.mpc
+        
+        if mpc == 0:
+            self.mar = self.ula.executar(0, self.pc, "PASS_B")
+            self.rd(); return 1
+        elif mpc == 1:
+            self.pc = self.ula.executar(self.pc, 1, "ADD")
+            self.rd(); return 2
+        elif mpc == 2:
+            self.ir = self.ula.executar(0, self.mbr, "PASS_B")
+            if self.ir == 0xFFFF: 
+                self.rodando = False; return 2
+            if self.ula.n: return 28
+            return 3
+        elif mpc == 3:
+            soma = self.ula.executar(self.ir, self.ir, "ADD")
+            self.tir = self.ula.executar(soma, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 19
+            return 4
+        elif mpc == 4:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 11
+            return 5
+        elif mpc == 5:
+            self.ula.executar(self.tir, 0, "PASS_A") 
+            if self.ula.n: return 9
+            return 6
+        elif mpc == 6:
+            self.mar = self.ula.executar(0, self.ir, "PASS_B")
+            self.rd(); return 7
+        elif mpc == 7:
+            self.rd(); return 8
+        elif mpc == 8:
+            self.ac = self.ula.executar(0, self.mbr, "PASS_B")
+            return 0
+        elif mpc == 9:
+            self.mar = self.ula.executar(0, self.ir, "PASS_B")
+            self.mbr = self.ula.executar(0, self.ac, "PASS_B")
+            self.wr(); return 10
+        elif mpc == 10:
+            self.wr(); return 0
+        elif mpc == 11:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 15
+            return 12
+        elif mpc == 12:
+            self.mar = self.ula.executar(0, self.ir, "PASS_B")
+            self.rd(); return 13
+        elif mpc == 13:
+            self.rd(); return 14
+        elif mpc == 14:
+            self.ac = self.ula.executar(self.mbr, self.ac, "ADD")
+            return 0
+        elif mpc == 15:
+            self.mar = self.ula.executar(0, self.ir, "PASS_B")
+            self.rd(); return 16
+        elif mpc == 16:
+            self.ac = self.ula.executar(self.ac, 1, "ADD")
+            self.rd(); return 17
+        elif mpc == 17:
+            self.a = self.ula.executar(0, self.mbr, "INV_B")
+            return 18
+        elif mpc == 18:
+            self.ac = self.ula.executar(self.ac, self.a, "ADD")
+            return 0
+        elif mpc == 19:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 25
+            return 20
+        elif mpc == 20:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 23
+            return 21
+        elif mpc == 21: 
+            self.ula.executar(self.ac, 0, "PASS_A")
+            if self.ula.n: return 0
+            return 22
+        elif mpc == 22:
+            self.pc = self.ula.executar(self.ir, self.amask, "AND")
+            return 0
+        elif mpc == 23: 
+            self.ula.executar(self.ac, 0, "PASS_A")
+            if self.ula.z: return 22
+            return 24
+        elif mpc == 24: return 0
+        elif mpc == 25:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 27
+            return 26
+        elif mpc == 26: 
+            self.pc = self.ula.executar(self.ir, self.amask, "AND")
+            return 0
+        elif mpc == 27: 
+            self.ac = self.ula.executar(self.ir, self.amask, "AND")
+            return 0
+        elif mpc == 28:
+            soma = self.ula.executar(self.ir, self.ir, "ADD")
+            self.tir = self.ula.executar(soma, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 40
+            return 29
+        elif mpc == 29:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 35
+            return 30
+        elif mpc == 30:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 33
+            return 31
+        elif mpc == 31: 
+            self.a = self.ula.executar(self.ir, self.sp, "ADD")
+            return 32
+        elif mpc == 32: 
+            self.mar = self.ula.executar(self.a, 0, "PASS_A")
+            self.rd(); return 7
+        elif mpc == 33: 
+            self.a = self.ula.executar(self.ir, self.sp, "ADD")
+            return 34
+        elif mpc == 34: 
+            self.mar = self.ula.executar(self.a, 0, "PASS_A")
+            self.mbr = self.ula.executar(self.ac, 0, "PASS_A")
+            self.wr(); return 10
+        elif mpc == 35:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 38
+            return 36
+        elif mpc == 36: 
+            self.a = self.ula.executar(self.ir, self.sp, "ADD")
+            return 37
+        elif mpc == 37: 
+            self.mar = self.ula.executar(self.a, 0, "PASS_A")
+            self.rd(); return 13
+        elif mpc == 38: 
+            self.a = self.ula.executar(self.ir, self.sp, "ADD")
+            return 39
+        elif mpc == 39:
+            self.mar = self.ula.executar(self.a, 0, "PASS_A")
+            self.rd(); return 16
+        elif mpc == 40:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 46
+            return 41
+        elif mpc == 41:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 44
+            return 42
+        elif mpc == 42: 
+            self.ula.executar(self.ac, 0, "PASS_A")
+            if self.ula.n: return 22 
+            return 43
+        elif mpc == 43: return 0
+        elif mpc == 44: 
+            self.ula.executar(self.ac, 0, "PASS_A")
+            if self.ula.z: return 0
+            return 45
+        elif mpc == 45: 
+            self.pc = self.ula.executar(self.ir, self.amask, "AND")
+            return 0
+        elif mpc == 46:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 50
+            return 47
+        elif mpc == 47: 
+            self.sp = self.ula.executar(self.sp, 0xFFFF, "ADD") 
+            return 48
+        elif mpc == 48:
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.mbr = self.ula.executar(self.pc, 0, "PASS_A")
+            self.wr(); return 49
+        elif mpc == 49: 
+            self.pc = self.ula.executar(self.ir, self.amask, "AND")
+            self.wr(); return 0
+        elif mpc == 50:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 65
+            return 51
+        elif mpc == 51:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 59
+            return 52
+        elif mpc == 52:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 56
+            return 53
+        elif mpc == 53: 
+            self.mar = self.ula.executar(self.ac, 0, "PASS_A")
+            self.rd(); return 54
+        elif mpc == 54:
+            self.sp = self.ula.executar(self.sp, 0xFFFF, "ADD")
+            self.rd(); return 55
+        elif mpc == 55:
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.wr(); return 10
+        elif mpc == 56: 
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.sp = self.ula.executar(self.sp, 1, "ADD")
+            self.rd(); return 57
+        elif mpc == 57:
+            self.rd(); return 58
+        elif mpc == 58:
+            self.mar = self.ula.executar(self.ac, 0, "PASS_A")
+            self.wr(); return 10
+        elif mpc == 59:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 62
+            return 60
+        elif mpc == 60: 
+            self.sp = self.ula.executar(self.sp, 0xFFFF, "ADD")
+            return 61
+        elif mpc == 61: 
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.mbr = self.ula.executar(self.ac, 0, "PASS_A")
+            self.wr(); return 10
+        elif mpc == 62: 
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.sp = self.ula.executar(self.sp, 1, "ADD")
+            self.rd(); return 63
+        elif mpc == 63:
+            self.rd(); return 64
+        elif mpc == 64:
+            self.ac = self.ula.executar(self.mbr, 0, "PASS_A")
+            return 0
+        elif mpc == 65:
+            self.tir = self.ula.executar(self.tir, 0, "PASS_A", lshift=True)
+            if self.ula.n: return 73
+            return 66
+        elif mpc == 66:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 70
+            return 67
+        elif mpc == 67: 
+            self.mar = self.ula.executar(self.sp, 0, "PASS_A")
+            self.sp = self.ula.executar(self.sp, 1, "ADD")
+            self.rd(); return 68
+        elif mpc == 68:
+            self.rd(); return 69
+        elif mpc == 69:
+            self.pc = self.ula.executar(self.mbr, 0, "PASS_A")
+            return 0
+        elif mpc == 70: 
+            self.a = self.ula.executar(self.ac, 0, "PASS_A")
+            return 71
+        elif mpc == 71:
+            self.ac = self.ula.executar(self.sp, 0, "PASS_A")
+            return 72
+        elif mpc == 72:
+            self.sp = self.ula.executar(self.a, 0, "PASS_A")
+            return 0
+        elif mpc == 73:
+            self.ula.executar(self.tir, 0, "PASS_A")
+            if self.ula.n: return 76
+            return 74
+        elif mpc == 74: 
+            self.a = self.ula.executar(self.ir, self.smask, "AND")
+            return 75
+        elif mpc == 75: 
+            self.sp = self.ula.executar(self.sp, self.a, "ADD")
+            return 0
+        elif mpc == 76: 
+            self.a = self.ula.executar(self.ir, self.smask, "AND")
+            return 77
+        elif mpc == 77:
+            self.a = self.ula.executar(self.a, 0, "INV_A")
+            return 78
+        elif mpc == 78: 
+            self.a = self.ula.executar(self.a, 1, "ADD")
+            return 75
 
-    # --- INSTRUÇÕES CORRIGIDAS ---
-
-    def halt(self): self.rodando = False
-
-    def load(self): # LODD: Carrega o valor que está no endereço X
-        end_operando = self.lerMemoria(self.pc) # Lê o endereço (ex: 50)
-        self.mar = end_operando
-        self.mbr = self.lerMemoria(self.mar)    # Vai na memória[50] pegar o valor
-        self.ac = self.mbr
-        self.pc += 1
-        self.atualizaFlag(self.ac)
-
-    def store(self): # STOD: Salva AC no endereço X
-        end_operando = self.lerMemoria(self.pc) # Lê o endereço alvo
-        self.mar = end_operando
-        self.mbr = self.ac
-        self.escreveNaMemoria(self.mar, self.mbr) # Grava AC na memória
-        self.pc += 1
-
-    def add(self): # ADDD: Soma ao AC o valor que está no endereço X
-        end_operando = self.lerMemoria(self.pc) # Lê o endereço
-        self.mar = end_operando
-        val = self.lerMemoria(self.mar)         # Busca o valor real
-        self.ac += val
-        self.pc += 1
-        self.atualizaFlag(self.ac)
-
-    def sub(self): # SUBD: Subtrai do AC o valor que está no endereço X
-        end_operando = self.lerMemoria(self.pc)
-        self.mar = end_operando
-        val = self.lerMemoria(self.mar)
-        self.ac -= val
-        self.pc += 1
-        self.atualizaFlag(self.ac)
-
-    def lodcons(self): # LOCO: Carrega a constante (Imediato) - MANTIDA
-        val_imediato = self.lerMemoria(self.pc)
-        self.ac = val_imediato
-        self.pc += 1
-        self.atualizaFlag(self.ac)
-
-    # --- Demais instruções (Pulos e Pilha) ---
-    def jpos(self):
-        dest = self.lerMemoria(self.pc)
-        if not self.negative_flag and not self.zero_flag: self.pc = dest
-        else: self.pc += 1
-
-    def jump(self):
-        dest = self.lerMemoria(self.pc)
-        self.pc = dest
-
-    def jumpZERO(self):
-        dest = self.lerMemoria(self.pc)
-        if self.zero_flag: self.pc = dest
-        else: self.pc += 1
-
-    def jneg(self):
-        dest = self.lerMemoria(self.pc)
-        if self.negative_flag: self.pc = dest
-        else: self.pc += 1
-
-    def stodl(self): # STODL (Lógica mantida do original: OR bitwise?)
-        end_operando = self.lerMemoria(self.pc)
-        self.mar = end_operando
-        val = self.lerMemoria(self.mar)
-        self.ac |= val
-        self.pc += 1
-        self.atualizaFlag(self.ac)
-
-    def addl(self):
-        self.mar = self.sp; self.mbr = self.lerMemoria(self.mar); self.ac += self.mbr; self.pc += 1; self.atualizaFlag(self.ac)
-    def insp(self):
-        self.sp += 1; self.pc += 1; self.atualizaFlag(self.sp)
-    def push(self):
-        self.operacaoPUSH(self.ac); self.pc += 1
-    def pop(self):
-        self.ac = self.operacaoPOP(); self.pc += 1; self.atualizaFlag(self.ac)
-    def ins_dummy(self): pass
-    def out_dummy(self): pass
-
-    # --- Ciclo de Execução ---
-    def atualizaFlag(self, valor):
-        self.zero_flag = (valor == 0)
-        self.negative_flag = (valor < 0)
-
-    def fetch(self):
-        if self.pc >= self.tamanhoDaMemoria:
-            self.rodando = False; return
-        # Pega a instrução
-        self.ir = self.lerMemoria(self.pc)
-        self.pc += 1
-
-    def decode(self):
-        return self.instructions.get(self.ir, None)
-
-    def execute(self, instrucao):
-        if instrucao: instrucao[1]()
+        raise NotImplementedError(f"Estado MPC {mpc} não mapeado.")
 
     def run_step(self):
         if not self.rodando: return False
-        try:
-            self.fetch()
-            instrucao = self.decode()
-            if instrucao:
-                self.execute(instrucao)
-                return True
-            else:
-                # Se for 0 (HALT implicito ou memória vazia) para
-                if self.ir == 0: 
-                    self.rodando = False
-                    return False
-                raise ValueError(f"Opcode desconhecido: {self.ir}")
-        except Exception as e:
-            raise e
-
-    def get_next_instruction_name(self):
-        if self.pc < self.tamanhoDaMemoria:
-            opcode = self.lerMemoria(self.pc)
-            if opcode in self.instructions:
-                return self.instructions[opcode][0]
-        return "---"
+        rodou_algo = False
+        while self.rodando:
+            self.mpc = self.run_micro_step()
+            rodou_algo = True
+            if self.mpc == 0: 
+                self.instrucoes_executadas += 1
+                break
+        return rodou_algo
 
     def load_program(self, programa):
         self.memoria = [0] * self.tamanhoDaMemoria
+        self.cache.ram = self.memoria
         for addr, valor in enumerate(programa):
-            self.escreveNaMemoria(addr, valor)
+            self.memoria[addr] = valor & 0xFFFF
         self.reset()
         
     def reset(self):
-        self.pc = 0
-        self.ac = 0
-        self.sp = self.tamanhoDaMemoria - 1
-        self.mar = 0
-        self.mbr = 0
-        self.ir = 0
-        self.zero_flag = False
-        self.negative_flag = False
+        self.pc = 0; self.ac = 0; self.sp = self.tamanhoDaMemoria - 1
+        self.mar = 0; self.mbr = 0; self.ir = 0; self.mpc = 0
+        self.tir = 0; self.a = 0
+        self.cache.reset()
+        self.ula.n = False; self.ula.z = False
+        self.ciclos_clock = 0
+        self.instrucoes_executadas = 0
         self.rodando = True
 
-
+# =====================================================================
+# 3. FRONTEND (INTERFACE MODERNIZADA)
+# =====================================================================
 
 class Mic1ViewerRunner:
     def __init__(self, root):
         self.root = root
-        self.root.title("Simulador MIC-1 - Final")
-        self.root.geometry("1100x720") 
+        self.root.title("Simulador MIC-1 - Dashboard")
+        self.root.geometry("1150x760") 
+        self.root.configure(bg="#e9ecef")
         
+        # Tema nativo mais limpo
+        style = ttk.Style()
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+            
         self.backend = MIC1Simulator()
         self.is_running = False
-
         self.code_font = font.Font(family="Consolas", size=11)
-        self.ui_style = ttk.Style(); self.ui_style.theme_use('clam')
 
         # TOPO
-        top_frame = tk.Frame(root, bg="#ddd", pady=10)
+        top_frame = tk.Frame(root, bg="#343a40", pady=15)
         top_frame.pack(fill=tk.X)
-        tk.Button(top_frame, text="📂 Carregar Arquivo", font=("Arial", 11, "bold"), bg="#4a90e2", fg="white", command=self.load_file).pack(side=tk.LEFT, padx=20)
-        self.lbl_filename = tk.Label(top_frame, text="...", bg="#ddd", font=("Arial", 10, "italic"))
-        self.lbl_filename.pack(side=tk.LEFT, padx=10)
+        btn_load = tk.Button(top_frame, text="📂 Carregar Arquivo", font=("Segoe UI", 11, "bold"), 
+                             bg="#4dabf7", fg="white", activebackground="#3bc9db", 
+                             relief=tk.FLAT, padx=15, pady=5, command=self.load_file)
+        btn_load.pack(side=tk.LEFT, padx=20)
+        
+        self.header_lbl = tk.Label(top_frame, text="MIC-1 Microprogramado", font=("Segoe UI", 16, "bold"), bg="#343a40", fg="white")
+        self.header_lbl.pack(side=tk.RIGHT, padx=20)
 
         # CENTRO
-        self.main_pane = tk.PanedWindow(root, orient=tk.HORIZONTAL, sashrelief=tk.RAISED)
-        self.main_pane.pack(fill=tk.BOTH, expand=True)
+        self.main_pane = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
+        self.main_pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
         # Esquerda (Código)
-        self.left_frame = tk.Frame(self.main_pane, bg="white")
-        self.main_pane.add(self.left_frame, width=500)
-        self.line_numbers = tk.Text(self.left_frame, width=4, padx=5, takefocus=0, border=0, background="#f0f0f0", state='disabled', font=self.code_font)
-        self.line_numbers.pack(side=tk.LEFT, fill=tk.Y)
-        self.code_view = tk.Text(self.left_frame, font=self.code_font, wrap="none", state='disabled', cursor="arrow")
-        self.code_view.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.setup_syntax_highlighting()
+        self.left_frame = ttk.Frame(self.main_pane)
+        self.main_pane.add(self.left_frame, weight=1)
+        self.code_view = tk.Text(self.left_frame, font=self.code_font, bg="#f8f9fa", fg="#212529", 
+                                 wrap="none", cursor="arrow", relief=tk.FLAT, padx=10, pady=10)
+        self.code_view.pack(fill=tk.BOTH, expand=True)
 
-        # Direita (Registradores)
-        self.right_frame = tk.Frame(self.main_pane, bg="#f5f5f5")
-        self.main_pane.add(self.right_frame)
-        tk.Label(self.right_frame, text="Estado da CPU", font=("Arial", 12, "bold"), bg="#f5f5f5").pack(pady=15)
-        self.setup_registers_display()
+        # Direita (Registradores e Stats organizados)
+        self.right_frame = ttk.Frame(self.main_pane)
+        self.main_pane.add(self.right_frame, weight=1)
+        self.setup_dashboard()
 
         # RODAPÉ
-        self.bottom_frame = tk.Frame(root, height=100, bg="#e0e0e0", pady=10)
+        self.bottom_frame = tk.Frame(root, bg="#dee2e6", pady=10)
         self.bottom_frame.pack(side=tk.BOTTOM, fill=tk.X)
         self.setup_controls()
-        self.console_label = tk.Label(root, text="Status: Aguardando...", bg="#ccc", anchor="w", font=("Consolas", 9))
-        self.console_label.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # --- Montador (Texto -> Números) ---
+    def setup_dashboard(self):
+        self.reg_labels = {}
+        
+        # Grupo 1: Macroarquitetura
+        lf_macro = ttk.LabelFrame(self.right_frame, text=" Macroarquitetura (Visível) ")
+        lf_macro.pack(fill=tk.X, padx=10, pady=5, ipadx=5, ipady=5)
+        self.create_reg_grid(lf_macro, ["PC", "AC", "SP", "MAR", "MBR", "IR"])
+
+        # Grupo 2: Microarquitetura
+        lf_micro = ttk.LabelFrame(self.right_frame, text=" Microarquitetura (Invisível) ")
+        lf_micro.pack(fill=tk.X, padx=10, pady=5, ipadx=5, ipady=5)
+        self.create_reg_grid(lf_micro, ["MPC", "TIR", "A", "Flags"])
+
+        # Grupo 3: Estatísticas
+        lf_stats = ttk.LabelFrame(self.right_frame, text=" Desempenho ")
+        lf_stats.pack(fill=tk.X, padx=10, pady=5, ipadx=5, ipady=5)
+        self.create_reg_grid(lf_stats, ["Ciclos de Clock", "Instruções Exec.", "Cache Hits", "Cache Misses"])
+
+    def create_reg_grid(self, parent, campos):
+        for i, campo in enumerate(campos):
+            tk.Label(parent, text=f"{campo}:", font=("Segoe UI", 10, "bold"), fg="#495057").grid(row=i//2, column=(i%2)*2, sticky="e", padx=(10, 5), pady=5)
+            val = tk.Label(parent, text="---", font=("Consolas", 11), bg="white", fg="#0b7285", width=14, relief=tk.SOLID, borderwidth=1)
+            val.grid(row=i//2, column=(i%2)*2 + 1, sticky="w", padx=(0, 15), pady=5)
+            self.reg_labels[campo] = val
+
     def montar_e_carregar(self, texto):
-        mnemonics = {dados[0]: opcode for opcode, dados in self.backend.instructions.items()}
+        opcodes = {
+            'LODD': 0x0, 'STOD': 0x1, 'ADDD': 0x2, 'SUBD': 0x3,
+            'JPOS': 0x4, 'JZER': 0x5, 'JUMP': 0x6, 'LOCO': 0x7,
+            'LODL': 0x8, 'STOL': 0x9, 'ADDL': 0xA, 'SUBL': 0xB,
+            'JNEG': 0xC, 'JNZE': 0xD, 'CALL': 0xE
+        }
+        opcodes_f = {
+            'PSHI': 0xF000, 'POPI': 0xF200, 'PUSH': 0xF400, 'POP': 0xF600,
+            'RETN': 0xF800, 'SWAP': 0xFA00, 'INSP': 0xFC00, 'DESP': 0xFE00
+        }
+        
+        labels = {}; linhas_limpas = []; pc_temp = 0
+        for linha in texto.split('\n'):
+            if '/' in linha: linha = linha.split('/')[0]
+            linha = linha.strip()
+            if not linha: continue
+            
+            if ':' in linha:
+                partes_label = linha.split(':', 1)
+                labels[partes_label[0].strip()] = pc_temp
+                linha = partes_label[1].strip()
+                if not linha: continue
+            
+            linhas_limpas.append(linha)
+            pc_temp += 1
+
         programa_binario = []
         try:
-            for linha in texto.split('\n'):
-                if '/' in linha: linha = linha.split('/')[0]
-                linha = linha.strip()
-                if not linha: continue
-                if ':' in linha: linha = linha.split(':')[1].strip()
-                
+            for linha in linhas_limpas:
                 partes = linha.split()
-                if not partes: continue
-                
                 instr = partes[0].upper()
-                if instr in mnemonics:
-                    programa_binario.append(mnemonics[instr])
+                
+                if instr == 'HALT':
+                    programa_binario.append(0xFFFF)
+                elif instr in opcodes:
+                    operando = 0
                     if len(partes) > 1:
-                        try: programa_binario.append(int(partes[1]))
-                        except: programa_binario.append(0) 
+                        arg = partes[1]
+                        if arg in labels: operando = labels[arg]
+                        else:
+                            try: operando = int(arg, 0) & 0x0FFF
+                            except: pass 
+                    programa_binario.append((opcodes[instr] << 12) | operando)
+                elif instr in opcodes_f:
+                    operando = 0
+                    if instr in ['INSP', 'DESP'] and len(partes) > 1:
+                        try: operando = int(partes[1], 0) & 0x00FF
+                        except: pass
+                    programa_binario.append(opcodes_f[instr] | operando)
+                else:
+                    try: programa_binario.append(int(instr, 0) & 0xFFFF)
+                    except ValueError: raise ValueError(f"Comando desconhecido: '{instr}'")
             
             self.backend.load_program(programa_binario)
             self.atualizar_interface()
-            self.log("Programa carregado com sucesso.")
+            self.console_label.config(text="Status: Programa carregado com sucesso.", fg="#2b8a3e")
         except Exception as e:
-            messagebox.showerror("Erro", str(e))
+            messagebox.showerror("Erro de Montagem", str(e))
 
     def load_file(self):
-        path = filedialog.askopenfilename(filetypes=[("Texto", "*.txt"), ("Assembly", "*.asm")])
+        path = filedialog.askopenfilename(filetypes=[("Texto", "*.txt")])
         if path:
             with open(path, "r", encoding="utf-8") as f: content = f.read()
-            self.code_view.config(state='normal')
             self.code_view.delete("1.0", tk.END)
             self.code_view.insert("1.0", content)
-            self.highlight_syntax()
-            self.update_line_numbers()
-            self.code_view.config(state='disabled')
-            self.lbl_filename.config(text=path)
             self.montar_e_carregar(content)
-
-    # --- Atualização Visual ---
-    def setup_registers_display(self):
-        frame = tk.Frame(self.right_frame, bg="#f5f5f5")
-        frame.pack(padx=20)
-        self.reg_labels = {}
-        # Lista atualizada sem TOS, com Next Instruction
-        campos = ["PC", "AC", "SP", "MAR", "MBR", "IR", "Next Inst.", "Flags"]
-        
-        for i, campo in enumerate(campos):
-            tk.Label(frame, text=f"{campo}:", font=("Arial", 11, "bold"), bg="#f5f5f5").grid(row=i, column=0, sticky="e", padx=10, pady=8)
-            val = tk.Label(frame, text="---", font=("Consolas", 12), bg="white", width=18, relief="sunken")
-            val.grid(row=i, column=1, sticky="w", padx=10, pady=8)
-            self.reg_labels[campo] = val
 
     def atualizar_interface(self):
         b = self.backend
+        
+        # Macro
         self.reg_labels["PC"].config(text=f"0x{b.pc:04X}")
         self.reg_labels["AC"].config(text=f"0x{b.ac:04X} ({b.ac})")
         self.reg_labels["SP"].config(text=f"0x{b.sp:04X}")
         self.reg_labels["MAR"].config(text=f"0x{b.mar:04X}")
         self.reg_labels["MBR"].config(text=f"0x{b.mbr:04X}")
-        self.reg_labels["IR"].config(text=f"0x{b.ir:02X}")
-        self.reg_labels["Flags"].config(text=f"Z={b.zero_flag} N={b.negative_flag}")
+        self.reg_labels["IR"].config(text=f"0x{b.ir:04X}")
         
-        # Pega a próxima instrução
-        next_inst = b.get_next_instruction_name()
-        self.reg_labels["Next Inst."].config(text=next_inst, fg="blue" if next_inst != "---" else "gray")
+        # Micro
+        self.reg_labels["MPC"].config(text=f"{b.mpc}")
+        self.reg_labels["TIR"].config(text=f"0x{b.tir:04X}")
+        self.reg_labels["A"].config(text=f"0x{b.a:04X}")
+        self.reg_labels["Flags"].config(text=f"Z={b.ula.z} N={b.ula.n}")
+        
+        # Stats
+        self.reg_labels["Ciclos de Clock"].config(text=str(b.ciclos_clock))
+        self.reg_labels["Instruções Exec."].config(text=str(b.instrucoes_executadas))
+        self.reg_labels["Cache Hits"].config(text=str(b.cache.hits))
+        self.reg_labels["Cache Misses"].config(text=str(b.cache.misses))
 
-    # --- Controles Corrigidos ---
     def action_step(self):
-        if not self.backend.rodando:
-            self.log("Fim do programa. Resete para reiniciar.")
+        if not self.backend.rodando: 
+            self.console_label.config(text="Status: Processador Parado (HALT).", fg="#c92a2a")
             return
-        try:
-            self.backend.run_step()
-            self.atualizar_interface()
-            self.log(f"Passo executado. PC={self.backend.pc}")
-        except Exception as e:
-            self.log(f"Erro: {e}")
-
-    def action_reset(self):
-        self.is_running = False
-        self.backend.reset() # Agora define rodando = True
+        self.backend.run_step()
         self.atualizar_interface()
-        self.log("Sistema resetado. Pronto.")
 
     def action_play(self):
-        if self.is_running: return
-        if not self.backend.rodando:
-            self.log("Precisa resetar antes de iniciar.")
-            return
         self.is_running = True
-        self.log("Executando...")
+        self.console_label.config(text="Status: Em Execução...", fg="#0b7285")
         self.run_loop()
 
     def run_loop(self):
         if self.is_running:
-            try:
-                rodou = self.backend.run_step()
+            if self.backend.run_step():
                 self.atualizar_interface()
-                if rodou:
-                    self.root.after(self.slider.get(), self.run_loop)
-                else:
-                    self.log("Fim da execução (HALT).")
-                    self.is_running = False
-            except Exception as e:
-                self.log(f"Erro: {e}")
+                delay = self.speed_slider.get()
+                self.root.after(int(delay), self.run_loop)
+            else:
                 self.is_running = False
+                self.atualizar_interface()
+                self.console_label.config(text="Status: Fim de Execução (HALT).", fg="#c92a2a")
 
-    def action_pause(self):
+    def action_pause(self): 
         self.is_running = False
-        self.log("Pausado.")
+        self.console_label.config(text="Status: Pausado.", fg="#e67700")
+
+    def action_reset(self):
+        self.is_running = False
+        content = self.code_view.get("1.0", tk.END)
+        self.montar_e_carregar(content)
 
     def setup_controls(self):
-        c_frame = tk.Frame(self.bottom_frame, bg="#e0e0e0"); c_frame.pack()
-        opts = {'padx': 10, 'pady': 5, 'font': ('Arial', 10, 'bold'), 'relief': 'raised'}
-        tk.Button(c_frame, text="⏹ Reset", bg="#ffcccc", command=self.action_reset, **opts).pack(side=tk.LEFT, padx=5)
-        tk.Button(c_frame, text="⏭ Passo", bg="#fff4cc", command=self.action_step, **opts).pack(side=tk.LEFT, padx=5)
-        tk.Button(c_frame, text="▶ Executar", bg="#ccffcc", command=self.action_play, **opts).pack(side=tk.LEFT, padx=5)
-        tk.Button(c_frame, text="⏸ Pausar", bg="#e0e0e0", command=self.action_pause, **opts).pack(side=tk.LEFT, padx=5)
-        tk.Label(c_frame, text="Delay (ms):", bg="#e0e0e0").pack(side=tk.LEFT, padx=10)
-        self.slider = tk.Scale(c_frame, from_=1000, to=50, orient=tk.HORIZONTAL, showvalue=1, length=100)
-        self.slider.set(500); self.slider.pack(side=tk.LEFT)
+        c_frame = tk.Frame(self.bottom_frame, bg="#dee2e6")
+        c_frame.pack(pady=5)
+        
+        btn_opts = {'font': ('Segoe UI', 10, 'bold'), 'relief': tk.FLAT, 'padx': 15, 'pady': 5}
+        tk.Button(c_frame, text="⏹ Reset", bg="#ffc9c9", activebackground="#ffa8a8", command=self.action_reset, **btn_opts).pack(side=tk.LEFT, padx=5)
+        tk.Button(c_frame, text="⏭ Passo", bg="#d8f5a2", activebackground="#c0eb75", command=self.action_step, **btn_opts).pack(side=tk.LEFT, padx=5)
+        tk.Button(c_frame, text="▶ Executar", bg="#b2f2bb", activebackground="#8ce99a", command=self.action_play, **btn_opts).pack(side=tk.LEFT, padx=5)
+        tk.Button(c_frame, text="⏸ Pausar", bg="#ffe8cc", activebackground="#ffd8a8", command=self.action_pause, **btn_opts).pack(side=tk.LEFT, padx=5)
+        
+        # O Slider de Velocidade
+        tk.Label(c_frame, text="Delay (ms):", font=("Segoe UI", 10), bg="#dee2e6").pack(side=tk.LEFT, padx=(20, 5))
+        self.speed_slider = tk.Scale(c_frame, from_=1000, to=10, orient=tk.HORIZONTAL, bg="#dee2e6", highlightthickness=0, length=120)
+        self.speed_slider.set(200)
+        self.speed_slider.pack(side=tk.LEFT)
 
-    def log(self, msg): self.console_label.config(text=f"Status: {msg}")
-
-    # Syntax e Linhas (Padrão)
-    def setup_syntax_highlighting(self):
-        self.code_view.tag_configure("instruction", foreground="blue", font=(self.code_font, 11, "bold"))
-        self.code_view.tag_configure("label", foreground="#cc0000")
-        self.code_view.tag_configure("comment", foreground="#008800")
-        self.code_view.tag_configure("number", foreground="#e67e22")
-    def highlight_syntax(self):
-        mnemonics = ['LOCO', 'LODD', 'STOD', 'ADDD', 'SUBD', 'JUMP', 'JZ', 'JPOS', 'JN', 'DESV', 'CALL', 'RETN', 'HALT', 'INS', 'OUT']
-        text = self.code_view.get("1.0", tk.END); lines = text.split('\n')
-        for i, line in enumerate(lines):
-            line_idx = i + 1
-            if "/" in line:
-                slash = line.find("/"); self.code_view.tag_add("comment", f"{line_idx}.{slash}", f"{line_idx}.end"); line = line[:slash]
-            words = line.replace(':', ' :').split(); start_char = 0
-            for w in words:
-                ws = line.find(w, start_char); start = f"{line_idx}.{ws}"; end = f"{line_idx}.{ws+len(w)}"
-                if w.upper() in mnemonics: self.code_view.tag_add("instruction", start, end)
-                elif w.endswith(":"): self.code_view.tag_add("label", start, end)
-                elif w.isdigit(): self.code_view.tag_add("number", start, end)
-                start_char = ws + len(w)
-    def update_line_numbers(self):
-        self.line_numbers.config(state='normal'); self.line_numbers.delete('1.0', tk.END)
-        lines = self.code_view.get('1.0', tk.END).split('\n'); lines.pop() if lines[-1] == '' else None
-        self.line_numbers.insert('1.0', "\n".join(str(i) for i in range(1, len(lines) + 1)))
-        self.line_numbers.config(state='disabled')
+        self.console_label = tk.Label(self.bottom_frame, text="Status: Aguardando código...", bg="#dee2e6", fg="#495057", font=("Consolas", 10, "bold"))
+        self.console_label.pack(pady=5)
 
 if __name__ == "__main__":
     root = tk.Tk()

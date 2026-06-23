@@ -1,0 +1,25 @@
+/ ==========================================
+/ PROGRAMA TESTE: Contagem Regressiva
+/ ==========================================
+
+INICIO: 
+    LOCO 3          / Carrega a constante 3 no AC
+    STOD CONTADOR   / Salva o 3 na variável CONTADOR
+
+LOOP:   
+    LODD CONTADOR   / Carrega o valor atual do CONTADOR no AC
+    JZER FIM        / Se AC for zero, desvia para a label FIM
+    
+    SUBD UM         / Subtrai o valor da variável UM (AC = AC - 1)
+    STOD CONTADOR   / Atualiza a variável CONTADOR na memória
+    
+    JUMP LOOP       / Volta para o início do loop
+
+FIM:    
+    HALT            / Para o processador
+
+/ ==========================================
+/ ÁREA DE DADOS (Variáveis)
+/ ==========================================
+CONTADOR: 0
+UM: 1
